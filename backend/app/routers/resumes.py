@@ -21,6 +21,7 @@ from app.schemas import (
     UpdateResumeContentRequest,
 )
 from app.services.ai_service import (
+    _dedupe_preserve,
     analyze_job_description,
     chat_resume_assistant,
     extract_candidate_profile,
@@ -81,6 +82,8 @@ def assistant_chat_endpoint(
     db: Session = Depends(get_db),
     _user: str = Depends(get_current_user),
 ):
+    candidate: Optional[Candidate] = None
+    rv: Optional[ResumeVersion] = None
     cand_dict = None
     resume_json = None
     report_dict = None
@@ -102,7 +105,7 @@ def assistant_chat_endpoint(
                 target_role = rv.target_job_role or ""
             if not jd_text:
                 jd_text = rv.job_description or ""
-            if not cand_dict:
+            if not candidate:
                 candidate = db.query(Candidate).filter(Candidate.id == rv.candidate_id).first()
                 if candidate:
                     cand_dict = _candidate_to_dict(candidate)
@@ -130,10 +133,148 @@ def assistant_chat_endpoint(
         target_job_role=target_role,
         job_description=jd_text,
     )
+
+    action_executed = "reply_only"
+    new_candidate_id = candidate.id if candidate else None
+    new_version_id = rv.id if rv else None
+    ats_score: Optional[int] = report_dict.get("overall_score") if report_dict else None
+    navigate_to: Optional[str] = None
+    resolved_role = result.target_job_role.strip() or target_role
+    resolved_jd = result.job_description.strip() or jd_text
+
+    if result.action == "create_candidate" and result.candidate_fields:
+        cf = result.candidate_fields.model_dump(exclude_none=True)
+        if not cf.get("full_name"):
+            cf["full_name"] = "New Candidate"
+        if "projects" in cf and cf["projects"]:
+            cf["projects"] = [p.model_dump() if hasattr(p, "model_dump") else p for p in cf["projects"]]
+        new_cand = Candidate(**cf)
+        if resolved_role and not new_cand.target_job_role:
+            new_cand.target_job_role = resolved_role
+        db.add(new_cand)
+        db.flush()
+        _log_activity(
+            db,
+            new_cand.id,
+            new_cand.full_name,
+            "Copilot Created Candidate",
+            f"Created profile for {new_cand.full_name} via AI Copilot",
+        )
+        new_rv, new_rep, _ = _build_and_score_resume(
+            db=db,
+            candidate=new_cand,
+            target_role=resolved_role or new_cand.target_job_role,
+            job_description=resolved_jd,
+            template_name=result.template_name or "classic_ats",
+            page_preference=result.page_preference or "one_page",
+        )
+        db.commit()
+        action_executed = "create_candidate_and_resume"
+        new_candidate_id = new_cand.id
+        new_version_id = new_rv.id
+        ats_score = new_rep.overall_score
+        navigate_to = f"/preview?candidateId={new_cand.id}&versionId={new_rv.id}"
+
+    elif result.action == "update_candidate" and candidate:
+        updates = result.candidate_fields.model_dump(exclude_none=True) if result.candidate_fields else {}
+        for field, val in updates.items():
+            if val not in ("", None, []):
+                setattr(candidate, field, val)
+        if result.skills_to_add:
+            candidate.technical_skills = _dedupe_preserve(
+                list(candidate.technical_skills or []) + list(result.skills_to_add)
+            )
+        _log_activity(
+            db,
+            candidate.id,
+            candidate.full_name,
+            "Copilot Updated Profile",
+            "Updated candidate profile directly from AI Copilot",
+        )
+        db.commit()
+        action_executed = "update_candidate"
+        navigate_to = f"/candidates/{candidate.id}"
+
+    elif result.action == "generate_resume" and candidate:
+        new_rv, new_rep, _ = _build_and_score_resume(
+            db=db,
+            candidate=candidate,
+            target_role=resolved_role,
+            job_description=resolved_jd,
+            template_name=result.template_name or "classic_ats",
+            page_preference=result.page_preference or "one_page",
+        )
+        db.commit()
+        action_executed = "generate_resume"
+        new_version_id = new_rv.id
+        ats_score = new_rep.overall_score
+        navigate_to = f"/preview?candidateId={candidate.id}&versionId={new_rv.id}"
+
+    elif result.action == "improve_or_edit_resume" and candidate and rv:
+        cand_dict = _candidate_to_dict(candidate)
+        current_content = ResumeContentSchema(**(rv.content_json or {}))
+        jd_analysis = (
+            analyze_job_description(cand_dict, resolved_role, resolved_jd)[0]
+            if resolved_jd != (rv.job_description or "")
+            else JobDescriptionAnalysis(**(rv.jd_analysis or {}))
+        )
+        before_eval = report_dict or evaluate_ats_compatibility(
+            cand_dict, current_content, resolved_jd, jd_analysis
+        )
+        improved_content, _ = improve_resume_content(
+            cand_dict,
+            current_content,
+            before_eval,
+            jd_analysis,
+            resolved_jd,
+            custom_instruction=result.optimization_instruction or msg_dicts[-1]["content"],
+        )
+        naukri_profile, _ = generate_naukri_profile(cand_dict, improved_content, resolved_role)
+        existing_count = (
+            db.query(ResumeVersion).filter(ResumeVersion.candidate_id == candidate.id).count()
+        )
+        new_num = existing_count + 1
+        new_rv = ResumeVersion(
+            candidate_id=candidate.id,
+            version_number=new_num,
+            title=f"{rv.title} (Copilot v{new_num})",
+            template_name=result.template_name or rv.template_name,
+            page_preference=result.page_preference or rv.page_preference,
+            target_job_role=resolved_role,
+            job_description=resolved_jd,
+            jd_analysis=jd_analysis.model_dump(),
+            content_json=improved_content.model_dump(),
+            naukri_profile_json=naukri_profile.model_dump(),
+            parent_version_id=rv.id,
+        )
+        db.add(new_rv)
+        db.flush()
+        after_eval = evaluate_ats_compatibility(cand_dict, improved_content, resolved_jd, jd_analysis)
+        after_rep = AtsReport(candidate_id=candidate.id, resume_version_id=new_rv.id, **after_eval)
+        db.add(after_rep)
+        candidate.status = "needs_improvement" if after_eval["overall_score"] < 75 else "ready"
+        _log_activity(
+            db,
+            candidate.id,
+            candidate.full_name,
+            "Copilot Optimized Resume",
+            f"Updated {new_rv.title} (Score: {before_eval.get('overall_score', 0)} -> {after_eval['overall_score']}/100)",
+        )
+        db.commit()
+        action_executed = "improve_or_edit_resume"
+        new_version_id = new_rv.id
+        ats_score = after_eval["overall_score"]
+        navigate_to = f"/preview?candidateId={candidate.id}&versionId={new_rv.id}"
+
     return {
+        "action_executed": action_executed,
         "reply": result.reply,
         "quick_ideas": result.quick_ideas,
         "recommended_changes": result.recommended_changes,
+        "candidate_id": new_candidate_id,
+        "resume_version_id": new_version_id,
+        "ats_score": ats_score,
+        "navigate_to": navigate_to,
         "ai_mode": ai_mode,
     }
 

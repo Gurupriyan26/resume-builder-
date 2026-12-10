@@ -299,6 +299,15 @@ class ShortlistingCoachResponse(BaseModel):
     custom_answer: str = ""
 
 
+CopilotActionType = Literal[
+    "reply_only",
+    "create_candidate",
+    "update_candidate",
+    "generate_resume",
+    "improve_or_edit_resume",
+]
+
+
 class AssistantMessageItem(BaseModel):
     role: Literal["user", "assistant"]
     content: str
@@ -313,9 +322,17 @@ class AssistantChatRequest(BaseModel):
 
 
 class AssistantChatPayload(BaseModel):
+    action: CopilotActionType = "reply_only"
     reply: str = ""
     quick_ideas: List[str] = Field(default_factory=list)
     recommended_changes: List[str] = Field(default_factory=list)
+    candidate_fields: Optional[CandidateUpdate] = None
+    skills_to_add: List[str] = Field(default_factory=list)
+    target_job_role: str = ""
+    job_description: str = ""
+    template_name: Optional[TemplateName] = None
+    page_preference: Optional[PagePreference] = None
+    optimization_instruction: str = ""
 
 
 class LoginRequest(BaseModel):

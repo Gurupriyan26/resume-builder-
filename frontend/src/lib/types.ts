@@ -218,13 +218,21 @@ export interface ShortlistingCoachResponse {
 export interface AssistantMessage {
   role: "user" | "assistant";
   content: string;
+  action_executed?: string;
+  ats_score?: number | null;
+  navigate_to?: string | null;
   quick_ideas?: string[];
   recommended_changes?: string[];
 }
 
 export interface AssistantChatResponse {
+  action_executed: string;
   reply: string;
   quick_ideas: string[];
   recommended_changes: string[];
+  candidate_id?: string | null;
+  resume_version_id?: string | null;
+  ats_score?: number | null;
+  navigate_to?: string | null;
   ai_mode: string;
 }

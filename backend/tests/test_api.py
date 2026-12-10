@@ -311,3 +311,21 @@ def test_full_mvp_workflow():
         cdata = chat_res.json()
         assert cdata["reply"]
         assert len(cdata["quick_ideas"]) >= 1
+
+        # 16. Copilot executes direct resume optimization action without copy-paste
+        act_res = client.post(
+            "/api/resumes/assistant-chat",
+            headers=headers,
+            json={
+                "candidate_id": qdata["candidate_id"],
+                "resume_version_id": opt_res.json()["improved_version"]["id"],
+                "messages": [
+                    {"role": "user", "content": "Optimize this resume to 95%+ right now."}
+                ],
+            },
+        )
+        assert act_res.status_code == 200
+        adata = act_res.json()
+        assert adata["action_executed"] == "improve_or_edit_resume"
+        assert adata["resume_version_id"]
+        assert adata["navigate_to"]

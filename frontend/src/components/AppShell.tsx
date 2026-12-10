@@ -61,7 +61,28 @@ export default function AppShell({
   const [username, setUsername] = useState<string>("admin");
   const [aiMode, setAiMode] = useState<string>("");
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [copilotOpen, setCopilotOpen] = useState(false);
+  const isAssistantPage = pathname.startsWith("/assistant");
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const saved = localStorage.getItem("ats_copilot_open");
+    if (saved !== null) {
+      setCopilotOpen(saved === "1");
+    } else {
+      setCopilotOpen(window.innerWidth >= 1280);
+    }
+  }, []);
+
+  const toggleCopilot = () => {
+    setCopilotOpen((prev) => {
+      const next = !prev;
+      if (typeof window !== "undefined") {
+        localStorage.setItem("ats_copilot_open", next ? "1" : "0");
+      }
+      return next;
+    });
+  };
 
   useEffect(() => {
     const token = getToken();
@@ -246,14 +267,20 @@ export default function AppShell({
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => setDrawerOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-indigo-200 bg-indigo-50 text-indigo-700 text-xs font-semibold hover:bg-indigo-100 transition-colors"
-            >
-              <Bot className="h-3.5 w-3.5" />
-              Ask AI Ideas
-            </button>
+            {!isAssistantPage && (
+              <button
+                type="button"
+                onClick={toggleCopilot}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border text-xs font-semibold transition-colors ${
+                  copilotOpen
+                    ? "border-indigo-600 bg-indigo-600 text-white shadow-sm"
+                    : "border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100"
+                }`}
+              >
+                <Bot className="h-3.5 w-3.5" />
+                {copilotOpen ? "Hide Copilot" : "AI Copilot"}
+              </button>
+            )}
             <Link
               href="/builder"
               className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 transition-colors"
@@ -271,35 +298,60 @@ export default function AppShell({
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-8 max-w-7xl w-full mx-auto">{children}</main>
-      </div>
+        <div className="flex-1 flex min-w-0">
+          <main className="flex-1 p-4 sm:p-8 max-w-6xl w-full mx-auto min-w-0">{children}</main>
 
-      {/* Slide-over Built-in AI Ideas Drawer (available on every page) */}
-      {drawerOpen && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/40 backdrop-blur-xs no-print">
-          <div className="w-full max-w-lg bg-white h-full shadow-2xl border-l border-slate-200 flex flex-col">
-            <div className="h-16 px-5 border-b border-slate-200 flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
-                <div className="h-8 w-8 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
-                  <Bot className="h-4 w-4" />
-                </div>
-                <div>
-                  <div className="text-sm font-bold text-slate-900">AI Resume Ideas Assistant</div>
-                  <div className="text-[11px] text-slate-500">
-                    Get resume ideas &amp; changes without leaving the app
+          {/* Docked Right-Hand Antigravity-Style AI Copilot on Desktop */}
+          {copilotOpen && !isAssistantPage && (
+            <aside className="hidden lg:flex w-[380px] xl:w-[410px] shrink-0 bg-white border-l border-slate-200/90 flex-col h-[calc(100vh-4rem)] sticky top-16 no-print">
+              <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <div className="h-7 w-7 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center">
+                    <Bot className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <div className="text-xs font-bold text-slate-900">AI Resume Copilot</div>
+                    <div className="text-[10px] text-slate-500">
+                      Build, edit &amp; fix directly in-place
+                    </div>
                   </div>
                 </div>
+                <button
+                  type="button"
+                  onClick={toggleCopilot}
+                  className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+                  aria-label="Collapse AI Copilot"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="flex-1 p-4 overflow-hidden">
+                <AiAssistantPanel compact />
+              </div>
+            </aside>
+          )}
+        </div>
+      </div>
+
+      {/* Mobile Slide-over Copilot */}
+      {copilotOpen && !isAssistantPage && (
+        <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/40 backdrop-blur-xs lg:hidden no-print">
+          <div className="w-full max-w-md bg-white h-full shadow-2xl border-l border-slate-200 flex flex-col">
+            <div className="h-14 px-4 border-b border-slate-200 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Bot className="h-4 w-4 text-indigo-600" />
+                <span className="text-sm font-bold text-slate-900">AI Resume Copilot</span>
               </div>
               <button
                 type="button"
-                onClick={() => setDrawerOpen(false)}
+                onClick={toggleCopilot}
                 className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
-                aria-label="Close AI Assistant"
+                aria-label="Close AI Copilot"
               >
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <div className="flex-1 p-5 overflow-hidden">
+            <div className="flex-1 p-4 overflow-hidden">
               <AiAssistantPanel compact />
             </div>
           </div>

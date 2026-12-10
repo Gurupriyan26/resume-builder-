@@ -1033,11 +1033,19 @@ def chat_resume_assistant(
 
     system_prompt = (
         f"{PRIVACY_SYSTEM_RULE}\n"
-        "You are an interactive built-in AI Resume & Career Ideas Assistant (like ChatGPT, embedded directly inside ATS Resume Studio).\n"
-        "Help the user brainstorm resume structure, headlines, summaries, truthful bullet rewrites, career-gap framing, "
-        "non-IT-to-IT transferable skills, JD tailoring, and shortlisting ideas.\n"
-        "Always clearly distinguish truthful suggestions based on the candidate's verified profile from optional new skills/projects "
-        "the candidate would need to confirm or learn.\n\n"
+        "You are an Antigravity-style Agentic AI Copilot embedded inside ATS Resume Studio.\n"
+        "Unlike a passive chat window, you can DIRECTLY execute workspace actions when the user asks you to build, "
+        "edit, optimize, fix, or update a candidate/resume so the user never has to copy-paste!\n\n"
+        "CHOOSE `action` CAREFULLY:\n"
+        "- IMPORTANT: Whenever the user gives an imperative command (e.g., 'create', 'build', 'generate', 'optimize', 'improve', 'fix', 'rewrite', 'add skill', 'update'), you MUST choose the matching execution action below instead of 'reply_only'.\n"
+        "- 'create_candidate': User pasted raw details of a new person/candidate and wants to add/build a profile or resume.\n"
+        "  Populate `candidate_fields` ONLY with facts explicitly stated by the user (plus `target_job_role`/`job_description` if given).\n"
+        "- 'update_candidate': User wants to add confirmed skills (`skills_to_add`) or update fields on the selected candidate.\n"
+        "- 'generate_resume': User wants to create/generate a new ATS resume (or tailor for a pasted JD) for the active candidate.\n"
+        "- 'improve_or_edit_resume': User wants to rewrite, optimize to 95%+, fix ATS gaps, change summary/headline/bullets, or switch template/page format on the active resume.\n"
+        "  Set `optimization_instruction` describing the exact edits to apply.\n"
+        "- 'reply_only': User is asking a question, asking for ideas/brainstorming, or diagnosing an error/score without requesting an immediate file/profile change.\n\n"
+        "Keep `reply` concise, clear, and helpful.\n\n"
         f"ACTIVE WORKSPACE CONTEXT:\n{context_blob}"
     )
 
@@ -1053,17 +1061,40 @@ def chat_resume_assistant(
         system_prompt=system_prompt,
         user_prompt="",
         schema_cls=AssistantChatPayload,
-        temperature=0.35,
+        temperature=0.25,
         history_messages=clean_history,
     )
     if parsed:
         return parsed, "openai"
 
     last_q = clean_history[-1]["content"]
+    low_q = last_q.lower()
     name = (candidate or {}).get("full_name") or "the candidate"
     role = target_job_role or (candidate or {}).get("target_job_role") or "the target role"
     skills = ", ".join((candidate or {}).get("technical_skills") or []) or "relevant technical skills"
     score = (ats_report or {}).get("overall_score")
+
+    action = "reply_only"
+    opt_inst = ""
+    skills_to_add: List[str] = []
+    cand_fields = None
+
+    if any(k in low_q for k in ["add skill", "confirm skill", "knows ", "has skill"]):
+        detected = _extract_skills_from_text(last_q, KNOWN_TECH_SKILLS)
+        if detected and candidate:
+            action = "update_candidate"
+            skills_to_add = detected
+    elif any(k in low_q for k in ["optimize", "improve", "95%", "rewrite", "fix score", "fix ats", "update summary", "make it better"]) and resume_content:
+        action = "improve_or_edit_resume"
+        opt_inst = last_q
+    elif any(k in low_q for k in ["create ats", "generate resume", "build resume", "make resume", "create resume"]) and candidate:
+        action = "generate_resume"
+    elif any(k in low_q for k in ["create candidate", "new candidate", "add candidate"]):
+        ext = _fallback_extract_profile(last_q)
+        if ext.full_name:
+            from app.schemas import CandidateUpdate
+            cand_fields = CandidateUpdate(**ext.model_dump())
+            action = "create_candidate"
 
     reply = (
         f"Here are practical resume ideas for {name} targeting {role}"
@@ -1071,10 +1102,13 @@ def chat_resume_assistant(
         + f": Lead with a clear headline combining '{role}' and your strongest verified skills ({skills}), "
         f"use action-verb bullets across projects and experience, and confirm any genuine missing JD keywords before optimizing."
     )
-    if last_q:
+    if action != "reply_only":
+        reply = f"Executed `{action}` directly in your workspace based on your instruction."
+    elif last_q:
         reply = f"Regarding \"{last_q[:80]}\": {reply}"
 
     return AssistantChatPayload(
+        action=action,
         reply=reply,
         quick_ideas=[
             f"Use headline format: '{role} | {skills.split(',')[0].strip()} | ...' for instant recruiter clarity.",
@@ -1084,6 +1118,9 @@ def chat_resume_assistant(
         recommended_changes=[
             "Highlight all verified technical skills directly inside the Professional Summary and Project bullets.",
             "Paste the target job description in Builder or ATS Analyzer to check exact keyword gaps.",
-            "Click 'Improve My Resume (Target 95%+)' after confirming any real missing skills.",
+            "Optimize to 95%+ after confirming any real missing skills.",
         ],
+        candidate_fields=cand_fields,
+        skills_to_add=skills_to_add,
+        optimization_instruction=opt_inst,
     ), "fallback"
