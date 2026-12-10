@@ -5,25 +5,45 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   BarChart3,
+  Bot,
   Briefcase,
   FileCheck2,
   FilePlus2,
   LayoutDashboard,
   LogOut,
   Menu,
+  Plus,
   ShieldCheck,
+  Sparkles,
   Users,
   X,
 } from "lucide-react";
+import AiAssistantPanel from "@/components/AiAssistantPanel";
 import { api, clearAuthSession, getToken, getUsername } from "@/lib/api";
 
-const NAV_ITEMS = [
-  { href: "/", label: "Dashboard", icon: LayoutDashboard },
-  { href: "/candidates", label: "Candidates", icon: Users },
-  { href: "/builder", label: "Resume Builder", icon: FilePlus2 },
-  { href: "/ats", label: "ATS Analyzer", icon: BarChart3 },
-  { href: "/naukri", label: "Naukri Profile", icon: Briefcase },
-  { href: "/preview", label: "Preview & Export", icon: FileCheck2 },
+const NAV_GROUPS = [
+  {
+    heading: "Workspace",
+    items: [
+      { href: "/", label: "Dashboard", icon: LayoutDashboard },
+      { href: "/candidates", label: "Candidates", icon: Users },
+    ],
+  },
+  {
+    heading: "Resume Studio",
+    items: [
+      { href: "/builder", label: "Resume Builder", icon: FilePlus2 },
+      { href: "/ats", label: "ATS Analyzer & Coach", icon: BarChart3 },
+      { href: "/assistant", label: "AI Ideas Assistant", icon: Bot },
+    ],
+  },
+  {
+    heading: "Output & Profiles",
+    items: [
+      { href: "/naukri", label: "Naukri Profile", icon: Briefcase },
+      { href: "/preview", label: "Preview & Export", icon: FileCheck2 },
+    ],
+  },
 ];
 
 export default function AppShell({
@@ -41,6 +61,7 @@ export default function AppShell({
   const [username, setUsername] = useState<string>("admin");
   const [aiMode, setAiMode] = useState<string>("");
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
 
   useEffect(() => {
     const token = getToken();
@@ -69,91 +90,133 @@ export default function AppShell({
 
   if (!ready) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50">
-        <div className="text-sm font-medium text-slate-500">Loading workspace...</div>
+      <div className="min-h-screen flex items-center justify-center bg-[#f4f6fb]">
+        <div className="flex items-center gap-2.5 text-sm font-medium text-slate-500">
+          <span className="h-2.5 w-2.5 rounded-full bg-indigo-600 animate-pulse" />
+          Loading ATS Resume Studio...
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen flex bg-slate-50 text-slate-900">
-      {/* Mobile overlay */}
+    <div className="min-h-screen flex bg-[#f4f6fb] text-slate-900">
       {mobileOpen && (
         <div
-          className="fixed inset-0 z-30 bg-slate-900/40 lg:hidden"
+          className="fixed inset-0 z-30 bg-slate-900/40 backdrop-blur-xs lg:hidden"
           onClick={() => setMobileOpen(false)}
         />
       )}
 
       {/* Sidebar */}
       <aside
-        className={`fixed inset-y-0 left-0 z-40 w-64 bg-white border-r border-slate-200 flex flex-col transition-transform duration-200 lg:static lg:translate-x-0 no-print ${
+        className={`fixed inset-y-0 left-0 z-40 w-68 bg-white border-r border-slate-200/80 flex flex-col transition-transform duration-200 lg:static lg:translate-x-0 no-print ${
           mobileOpen ? "translate-x-0" : "-translate-x-full"
         }`}
+        style={{ width: "16.5rem" }}
       >
-        <div className="h-16 px-5 flex items-center justify-between border-b border-slate-200">
-          <Link href="/" className="flex items-center gap-2.5">
-            <div className="h-8 w-8 rounded-lg bg-blue-600 text-white flex items-center justify-center font-bold text-sm">
-              AR
+        <div className="h-16 px-5 flex items-center justify-between border-b border-slate-100">
+          <Link href="/" className="flex items-center gap-3">
+            <div className="h-9 w-9 rounded-xl bg-gradient-to-br from-indigo-600 to-blue-600 text-white flex items-center justify-center shadow-sm">
+              <Sparkles className="h-4 w-4" />
             </div>
             <div>
-              <div className="text-sm font-semibold text-slate-900 leading-tight">
+              <div className="text-sm font-bold text-slate-900 leading-tight">
                 ATS Resume Studio
               </div>
-              <div className="text-[11px] text-slate-500">Personal Candidate Hub</div>
+              <div className="text-[11px] font-medium text-slate-400">
+                Personal Talent Suite
+              </div>
             </div>
           </Link>
           <button
             type="button"
             onClick={() => setMobileOpen(false)}
-            className="lg:hidden p-1 text-slate-500 hover:text-slate-700"
+            className="lg:hidden p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
             aria-label="Close navigation"
           >
             <X className="h-5 w-5" />
           </button>
         </div>
 
-        <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active =
-              item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                onClick={() => setMobileOpen(false)}
-                className={`flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
-                  active
-                    ? "bg-blue-50 text-blue-700"
-                    : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-                }`}
-              >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
-              </Link>
-            );
-          })}
+        <nav className="flex-1 px-3.5 py-5 space-y-6 overflow-y-auto">
+          {NAV_GROUPS.map((group) => (
+            <div key={group.heading}>
+              <div className="px-3 mb-2 text-[10px] font-bold uppercase tracking-widest text-slate-400">
+                {group.heading}
+              </div>
+              <div className="space-y-1">
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const active =
+                    item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
+                  return (
+                    <Link
+                      key={item.href}
+                      href={item.href}
+                      onClick={() => setMobileOpen(false)}
+                      className={`group flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13px] font-medium transition-all ${
+                        active
+                          ? "bg-indigo-50 text-indigo-700 shadow-[inset_3px_0_0_#4f46e5]"
+                          : "text-slate-600 hover:bg-slate-100/80 hover:text-slate-900"
+                      }`}
+                    >
+                      <Icon
+                        className={`h-4 w-4 shrink-0 transition-colors ${
+                          active
+                            ? "text-indigo-600"
+                            : "text-slate-400 group-hover:text-slate-700"
+                        }`}
+                      />
+                      <span>{item.label}</span>
+                    </Link>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
         </nav>
 
-        <div className="p-4 border-t border-slate-200 space-y-3">
-          <div className="rounded-lg bg-slate-50 border border-slate-200 p-3">
-            <div className="flex items-center gap-1.5 text-xs font-medium text-slate-700">
-              <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
-              <span>Private & Isolated</span>
+        <div className="p-4 border-t border-slate-100 space-y-3 bg-slate-50/60">
+          <div className="rounded-xl bg-white border border-slate-200/80 p-3 shadow-2xs">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+                <span>AI Engine</span>
+              </div>
+              <span
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                  aiMode === "openai"
+                    ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                    : "bg-amber-50 text-amber-700 border border-amber-200"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    aiMode === "openai" ? "bg-emerald-500" : "bg-amber-500"
+                  }`}
+                />
+                {aiMode === "openai" ? "LLM Active" : "Fallback"}
+              </span>
             </div>
-            <p className="text-[11px] text-slate-500 mt-1 leading-relaxed">
+            <p className="text-[11px] text-slate-500 mt-1.5 leading-relaxed">
               {aiMode === "openai"
-                ? "AI Engine: OpenAI Structured JSON (no training storage)."
-                : "AI Engine: Local Fallback Mode. Add OPENAI_API_KEY in backend/.env for OpenAI LLM."}
+                ? "Connected via backend env. Candidate records remain isolated."
+                : "Add OPENAI_API_KEY in backend/.env to enable LLM generation."}
             </p>
           </div>
-          <div className="flex items-center justify-between text-xs text-slate-600">
-            <span className="truncate font-medium">Signed in: {username}</span>
+
+          <div className="flex items-center justify-between px-1 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="h-7 w-7 rounded-full bg-indigo-100 text-indigo-700 font-bold flex items-center justify-center text-[11px] uppercase shrink-0">
+                {username.slice(0, 2)}
+              </div>
+              <span className="truncate font-semibold text-slate-700">{username}</span>
+            </div>
             <button
               type="button"
               onClick={handleLogout}
-              className="inline-flex items-center gap-1 text-slate-500 hover:text-red-600 font-medium"
+              className="inline-flex items-center gap-1 text-slate-500 hover:text-red-600 font-medium transition-colors"
             >
               <LogOut className="h-3.5 w-3.5" />
               Logout
@@ -164,43 +227,84 @@ export default function AppShell({
 
       {/* Main Content */}
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="h-16 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4 no-print">
+        <header className="sticky top-0 z-20 h-16 bg-white/90 backdrop-blur-md border-b border-slate-200/80 px-4 sm:px-8 flex items-center justify-between gap-4 no-print">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
-              className="lg:hidden p-2 rounded-lg text-slate-600 hover:bg-slate-100"
+              className="lg:hidden p-2 rounded-xl text-slate-600 hover:bg-slate-100"
               aria-label="Open navigation"
             >
               <Menu className="h-5 w-5" />
             </button>
             <div className="min-w-0">
-              <h1 className="text-lg font-semibold text-slate-900 truncate">{title}</h1>
+              <h1 className="text-base sm:text-lg font-bold text-slate-900 truncate">{title}</h1>
               {subtitle && (
-                <p className="text-xs text-slate-500 truncate">{subtitle}</p>
+                <p className="text-xs text-slate-500 truncate hidden sm:block">{subtitle}</p>
               )}
             </div>
           </div>
-          <div className="flex items-center gap-2">
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setDrawerOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-indigo-200 bg-indigo-50 text-indigo-700 text-xs font-semibold hover:bg-indigo-100 transition-colors"
+            >
+              <Bot className="h-3.5 w-3.5" />
+              Ask AI Ideas
+            </button>
+            <Link
+              href="/builder"
+              className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 transition-colors"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-indigo-600" />
+              Quick Convert Resume
+            </Link>
             <Link
               href="/candidates?new=1"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs sm:text-sm font-medium hover:bg-blue-700 transition-colors"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-blue-600 text-white text-xs font-semibold shadow-sm hover:from-indigo-700 hover:to-blue-700 transition-all"
             >
-              + New Candidate
+              <Plus className="h-3.5 w-3.5" />
+              New Candidate
             </Link>
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-6 max-w-7xl w-full mx-auto">
-          {aiMode === "fallback" && (
-            <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-800 no-print">
-              <strong>Local Fallback AI Mode active:</strong> Add your <code>OPENAI_API_KEY</code> to{" "}
-              <code>backend/.env</code> and restart FastAPI to enable OpenAI Structured JSON generation.
-            </div>
-          )}
-          {children}
-        </main>
+        <main className="flex-1 p-4 sm:p-8 max-w-7xl w-full mx-auto">{children}</main>
       </div>
+
+      {/* Slide-over Built-in AI Ideas Drawer (available on every page) */}
+      {drawerOpen && (
+        <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/40 backdrop-blur-xs no-print">
+          <div className="w-full max-w-lg bg-white h-full shadow-2xl border-l border-slate-200 flex flex-col">
+            <div className="h-16 px-5 border-b border-slate-200 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="h-8 w-8 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
+                  <Bot className="h-4 w-4" />
+                </div>
+                <div>
+                  <div className="text-sm font-bold text-slate-900">AI Resume Ideas Assistant</div>
+                  <div className="text-[11px] text-slate-500">
+                    Get resume ideas &amp; changes without leaving the app
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+                aria-label="Close AI Assistant"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="flex-1 p-5 overflow-hidden">
+              <AiAssistantPanel compact />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

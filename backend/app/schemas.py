@@ -280,6 +280,44 @@ class AnalyzeJdRequest(BaseModel):
     job_description: str
 
 
+class ImproveResumeRequest(BaseModel):
+    target_job_role: Optional[str] = None
+    job_description: Optional[str] = None
+    custom_instruction: str = ""
+
+
+class CoachRequest(BaseModel):
+    question: str = ""
+    target_job_role: str = ""
+    job_description: str = ""
+
+
+class ShortlistingCoachResponse(BaseModel):
+    shortlisting_ideas: List[str] = Field(default_factory=list)
+    changes_to_reach_95: List[str] = Field(default_factory=list)
+    suggested_bullet_rewrites: List[str] = Field(default_factory=list)
+    custom_answer: str = ""
+
+
+class AssistantMessageItem(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+
+
+class AssistantChatRequest(BaseModel):
+    candidate_id: Optional[str] = None
+    resume_version_id: Optional[str] = None
+    target_job_role: str = ""
+    job_description: str = ""
+    messages: List[AssistantMessageItem] = Field(default_factory=list)
+
+
+class AssistantChatPayload(BaseModel):
+    reply: str = ""
+    quick_ideas: List[str] = Field(default_factory=list)
+    recommended_changes: List[str] = Field(default_factory=list)
+
+
 class LoginRequest(BaseModel):
     username: str
     password: str

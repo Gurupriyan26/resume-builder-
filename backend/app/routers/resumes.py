@@ -1,14 +1,20 @@
-from typing import Any, Dict
+import uuid
+from pathlib import Path
+from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Response, UploadFile
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
+from app.config import get_settings
 from app.database import get_db
-from app.models import ActivityLog, AtsReport, Candidate, ResumeVersion
+from app.models import ActivityLog, AtsReport, Candidate, ResumeVersion, UploadedResume
 from app.schemas import (
     AnalyzeJdRequest,
+    AssistantChatRequest,
+    CoachRequest,
     GenerateResumeRequest,
+    ImproveResumeRequest,
     JobDescriptionAnalysis,
     ResumeContentSchema,
     ResumeVersionOut,
@@ -16,12 +22,16 @@ from app.schemas import (
 )
 from app.services.ai_service import (
     analyze_job_description,
+    chat_resume_assistant,
+    extract_candidate_profile,
     generate_naukri_profile,
     generate_resume_content,
+    generate_shortlisting_coach,
     improve_resume_content,
 )
 from app.services.ats_analyzer import evaluate_ats_compatibility
 from app.services.exporter import export_resume_docx, export_resume_pdf
+from app.services.parser import extract_resume_text
 
 router = APIRouter(prefix="/api/resumes", tags=["Resumes & ATS"])
 
@@ -65,6 +75,69 @@ def _log_activity(db: Session, candidate_id: str, candidate_name: str, action: s
     )
 
 
+@router.post("/assistant-chat")
+def assistant_chat_endpoint(
+    payload: AssistantChatRequest,
+    db: Session = Depends(get_db),
+    _user: str = Depends(get_current_user),
+):
+    cand_dict = None
+    resume_json = None
+    report_dict = None
+    target_role = payload.target_job_role.strip()
+    jd_text = payload.job_description.strip()
+
+    if payload.candidate_id:
+        candidate = db.query(Candidate).filter(Candidate.id == payload.candidate_id).first()
+        if candidate:
+            cand_dict = _candidate_to_dict(candidate)
+            if not target_role:
+                target_role = candidate.target_job_role or ""
+
+    if payload.resume_version_id:
+        rv = db.query(ResumeVersion).filter(ResumeVersion.id == payload.resume_version_id).first()
+        if rv:
+            resume_json = rv.content_json or {}
+            if not target_role:
+                target_role = rv.target_job_role or ""
+            if not jd_text:
+                jd_text = rv.job_description or ""
+            if not cand_dict:
+                candidate = db.query(Candidate).filter(Candidate.id == rv.candidate_id).first()
+                if candidate:
+                    cand_dict = _candidate_to_dict(candidate)
+            latest_rep = (
+                db.query(AtsReport)
+                .filter(AtsReport.resume_version_id == rv.id)
+                .order_by(AtsReport.created_at.desc())
+                .first()
+            )
+            if latest_rep:
+                report_dict = {
+                    "overall_score": latest_rep.overall_score,
+                    "category_scores": latest_rep.category_scores,
+                    "missing_keywords": latest_rep.missing_keywords,
+                    "unhighlighted_skills": latest_rep.unhighlighted_skills,
+                    "what_should_be_improved": latest_rep.what_should_be_improved,
+                }
+
+    msg_dicts = [{"role": m.role, "content": m.content} for m in payload.messages]
+    result, ai_mode = chat_resume_assistant(
+        messages=msg_dicts,
+        candidate=cand_dict,
+        resume_content=resume_json,
+        ats_report=report_dict,
+        target_job_role=target_role,
+        job_description=jd_text,
+    )
+    return {
+        "reply": result.reply,
+        "quick_ideas": result.quick_ideas,
+        "recommended_changes": result.recommended_changes,
+        "ai_mode": ai_mode,
+    }
+
+
 @router.post("/analyze-jd")
 def analyze_jd_endpoint(
     payload: AnalyzeJdRequest,
@@ -85,28 +158,27 @@ def analyze_jd_endpoint(
     }
 
 
-@router.post("/generate")
-def generate_resume_endpoint(
-    payload: GenerateResumeRequest,
-    db: Session = Depends(get_db),
-    _user: str = Depends(get_current_user),
-):
-    candidate = db.query(Candidate).filter(Candidate.id == payload.candidate_id).first()
-    if not candidate:
-        raise HTTPException(status_code=404, detail="Candidate not found")
-
+def _build_and_score_resume(
+    db: Session,
+    candidate: Candidate,
+    target_role: str,
+    job_description: str,
+    template_name: str,
+    page_preference: str,
+    title: str = "",
+) -> tuple[ResumeVersion, AtsReport, str]:
     cand_dict = _candidate_to_dict(candidate)
-    target_role = payload.target_job_role or candidate.target_job_role or "Target Role"
-    jd_analysis, _ = analyze_job_description(cand_dict, target_role, payload.job_description)
+    resolved_role = target_role or candidate.target_job_role or "Target Role"
+    jd_analysis, _ = analyze_job_description(cand_dict, resolved_role, job_description)
 
     resume_content, ai_mode = generate_resume_content(
         cand_dict,
-        target_role,
-        payload.job_description,
+        resolved_role,
+        job_description,
         jd_analysis,
-        payload.page_preference,
+        page_preference,
     )
-    naukri_profile, _ = generate_naukri_profile(cand_dict, resume_content, target_role)
+    naukri_profile, _ = generate_naukri_profile(cand_dict, resume_content, resolved_role)
 
     existing_count = (
         db.query(ResumeVersion)
@@ -114,16 +186,16 @@ def generate_resume_endpoint(
         .count()
     )
     version_num = existing_count + 1
-    version_title = payload.title.strip() or f"{target_role} - v{version_num}"
+    version_title = title.strip() or f"{resolved_role} - v{version_num}"
 
     rv = ResumeVersion(
         candidate_id=candidate.id,
         version_number=version_num,
         title=version_title,
-        template_name=payload.template_name,
-        page_preference=payload.page_preference,
-        target_job_role=target_role,
-        job_description=payload.job_description,
+        template_name=template_name,
+        page_preference=page_preference,
+        target_job_role=resolved_role,
+        job_description=job_description,
         jd_analysis=jd_analysis.model_dump(),
         content_json=resume_content.model_dump(),
         naukri_profile_json=naukri_profile.model_dump(),
@@ -132,7 +204,7 @@ def generate_resume_endpoint(
     db.flush()
 
     ats_eval = evaluate_ats_compatibility(
-        cand_dict, resume_content, payload.job_description, jd_analysis
+        cand_dict, resume_content, job_description, jd_analysis
     )
     report = AtsReport(
         candidate_id=candidate.id,
@@ -148,6 +220,125 @@ def generate_resume_endpoint(
         candidate.full_name,
         "Resume Generated",
         f"Generated {version_title} (Estimated ATS Score: {ats_eval['overall_score']}/100)",
+    )
+    return rv, report, ai_mode
+
+
+@router.post("/upload-and-generate")
+async def upload_and_generate_endpoint(
+    file: UploadFile = File(...),
+    target_job_role: str = Form(""),
+    job_description: str = Form(""),
+    template_name: str = Form("classic_ats"),
+    page_preference: str = Form("one_page"),
+    db: Session = Depends(get_db),
+    _user: str = Depends(get_current_user),
+):
+    filename = file.filename or "resume.pdf"
+    ext = Path(filename).suffix.lower().lstrip(".")
+    if ext not in {"pdf", "docx"}:
+        raise HTTPException(status_code=400, detail="Only PDF and DOCX files are supported.")
+
+    settings = get_settings()
+    cand_id = str(uuid.uuid4())
+    cand_dir = settings.upload_path / cand_id
+    cand_dir.mkdir(parents=True, exist_ok=True)
+    stored_path = cand_dir / f"{uuid.uuid4()}_{Path(filename).name}"
+    stored_path.write_bytes(await file.read())
+
+    raw_text = extract_resume_text(stored_path, ext)
+    extracted, _ = extract_candidate_profile(raw_text)
+    ext_data = extracted.model_dump()
+    fallback_name = Path(filename).stem.replace("_", " ").replace("-", " ").strip() or "Candidate"
+    resolved_name = ext_data.get("full_name") or fallback_name
+    resolved_role = target_job_role.strip() or ext_data.get("target_job_role") or ""
+
+    candidate = Candidate(
+        id=cand_id,
+        full_name=resolved_name,
+        email=ext_data.get("email", ""),
+        phone=ext_data.get("phone", ""),
+        current_location=ext_data.get("current_location", ""),
+        career_objective=ext_data.get("career_objective", ""),
+        educational_qualification=ext_data.get("educational_qualification", ""),
+        college_university=ext_data.get("college_university", ""),
+        graduation_year=ext_data.get("graduation_year", ""),
+        previous_company=ext_data.get("previous_company", ""),
+        previous_designation=ext_data.get("previous_designation", ""),
+        total_work_experience=ext_data.get("total_work_experience", ""),
+        employment_dates=ext_data.get("employment_dates", ""),
+        career_gap_details=ext_data.get("career_gap_details", ""),
+        technical_skills=ext_data.get("technical_skills", []),
+        soft_skills=ext_data.get("soft_skills", []),
+        certifications=ext_data.get("certifications", []),
+        internship_experience=ext_data.get("internship_experience", ""),
+        projects=ext_data.get("projects", []),
+        achievements=ext_data.get("achievements", []),
+        target_job_role=resolved_role,
+        candidate_category=ext_data.get("candidate_category", "fresher"),
+        experience_level=ext_data.get("experience_level", "Fresher"),
+        missing_info_questions=ext_data.get("missing_info_questions", []),
+        status="pending_review",
+    )
+    db.add(candidate)
+    db.flush()
+
+    db.add(
+        UploadedResume(
+            candidate_id=candidate.id,
+            filename=Path(filename).name,
+            file_path=str(stored_path),
+            file_type=ext,
+            extracted_text=raw_text,
+        )
+    )
+    _log_activity(
+        db,
+        candidate.id,
+        candidate.full_name,
+        "Quick Resume Upload",
+        f"Uploaded {Path(filename).name} and converted directly to ATS resume",
+    )
+
+    rv, report, ai_mode = _build_and_score_resume(
+        db=db,
+        candidate=candidate,
+        target_role=resolved_role,
+        job_description=job_description,
+        template_name=template_name,
+        page_preference=page_preference,
+    )
+    db.commit()
+    db.refresh(rv)
+    db.refresh(report)
+
+    return {
+        "candidate_id": candidate.id,
+        "resume_version": ResumeVersionOut.model_validate(rv).model_dump(),
+        "ats_report": report.id,
+        "missing_info_questions": candidate.missing_info_questions or [],
+        "ai_mode": ai_mode,
+    }
+
+
+@router.post("/generate")
+def generate_resume_endpoint(
+    payload: GenerateResumeRequest,
+    db: Session = Depends(get_db),
+    _user: str = Depends(get_current_user),
+):
+    candidate = db.query(Candidate).filter(Candidate.id == payload.candidate_id).first()
+    if not candidate:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    rv, report, ai_mode = _build_and_score_resume(
+        db=db,
+        candidate=candidate,
+        target_role=payload.target_job_role,
+        job_description=payload.job_description,
+        template_name=payload.template_name,
+        page_preference=payload.page_preference,
+        title=payload.title,
     )
     db.commit()
     db.refresh(rv)
@@ -221,9 +412,66 @@ def update_resume_version(
     return rv
 
 
+@router.post("/{version_id}/coach")
+def coach_resume_endpoint(
+    version_id: str,
+    payload: CoachRequest = Body(default_factory=CoachRequest),
+    db: Session = Depends(get_db),
+    _user: str = Depends(get_current_user),
+):
+    rv = db.query(ResumeVersion).filter(ResumeVersion.id == version_id).first()
+    if not rv:
+        raise HTTPException(status_code=404, detail="Resume version not found")
+    candidate = db.query(Candidate).filter(Candidate.id == rv.candidate_id).first()
+    if not candidate:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    cand_dict = _candidate_to_dict(candidate)
+    resume_content = ResumeContentSchema(**(rv.content_json or {}))
+    jd_text = payload.job_description.strip() or rv.job_description or ""
+    target_role = payload.target_job_role.strip() or rv.target_job_role or candidate.target_job_role or ""
+    jd_analysis = (
+        analyze_job_description(cand_dict, target_role, jd_text)[0]
+        if payload.job_description.strip()
+        else JobDescriptionAnalysis(**(rv.jd_analysis or {}))
+    )
+
+    latest_report = (
+        db.query(AtsReport)
+        .filter(AtsReport.resume_version_id == rv.id)
+        .order_by(AtsReport.created_at.desc())
+        .first()
+    )
+    if latest_report and not payload.job_description.strip():
+        report_dict = {
+            "overall_score": latest_report.overall_score,
+            "category_scores": latest_report.category_scores,
+            "matching_keywords": latest_report.matching_keywords,
+            "missing_keywords": latest_report.missing_keywords,
+            "unhighlighted_skills": latest_report.unhighlighted_skills,
+            "what_should_be_improved": latest_report.what_should_be_improved,
+        }
+    else:
+        report_dict = evaluate_ats_compatibility(cand_dict, resume_content, jd_text, jd_analysis)
+
+    coach, ai_mode = generate_shortlisting_coach(
+        cand_dict,
+        resume_content,
+        report_dict,
+        jd_analysis,
+        jd_text,
+        payload.question,
+    )
+    return {
+        "coach": coach.model_dump(),
+        "ai_mode": ai_mode,
+    }
+
+
 @router.post("/{version_id}/improve")
 def improve_resume_endpoint(
     version_id: str,
+    payload: Optional[ImproveResumeRequest] = Body(default=None),
     db: Session = Depends(get_db),
     _user: str = Depends(get_current_user),
 ):
@@ -237,7 +485,14 @@ def improve_resume_endpoint(
 
     cand_dict = _candidate_to_dict(candidate)
     current_content = ResumeContentSchema(**(rv.content_json or {}))
-    jd_analysis = JobDescriptionAnalysis(**(rv.jd_analysis or {}))
+    jd_text = (payload.job_description if payload and payload.job_description is not None else rv.job_description) or ""
+    target_role = (payload.target_job_role if payload and payload.target_job_role else rv.target_job_role) or ""
+    custom_instruction = payload.custom_instruction if payload else ""
+
+    if payload and payload.job_description is not None:
+        jd_analysis, _ = analyze_job_description(cand_dict, target_role, jd_text)
+    else:
+        jd_analysis = JobDescriptionAnalysis(**(rv.jd_analysis or {}))
 
     latest_before_report = (
         db.query(AtsReport)
@@ -245,27 +500,29 @@ def improve_resume_endpoint(
         .order_by(AtsReport.created_at.desc())
         .first()
     )
-    if latest_before_report:
+    if latest_before_report and not (payload and payload.job_description is not None):
         before_dict = {
             "id": latest_before_report.id,
             "overall_score": latest_before_report.overall_score,
             "category_scores": latest_before_report.category_scores,
+            "missing_keywords": latest_before_report.missing_keywords,
+            "unhighlighted_skills": latest_before_report.unhighlighted_skills,
             "what_should_be_improved": latest_before_report.what_should_be_improved,
         }
     else:
-        before_eval = evaluate_ats_compatibility(
-            cand_dict, current_content, rv.job_description or "", jd_analysis
+        before_dict = evaluate_ats_compatibility(
+            cand_dict, current_content, jd_text, jd_analysis
         )
-        before_dict = before_eval
 
     improved_content, ai_mode = improve_resume_content(
         cand_dict,
         current_content,
         before_dict,
         jd_analysis,
-        rv.job_description or "",
+        jd_text,
+        custom_instruction=custom_instruction,
     )
-    naukri_profile, _ = generate_naukri_profile(cand_dict, improved_content, rv.target_job_role)
+    naukri_profile, _ = generate_naukri_profile(cand_dict, improved_content, target_role)
 
     existing_count = (
         db.query(ResumeVersion)
@@ -279,9 +536,9 @@ def improve_resume_endpoint(
         title=f"{rv.title} (Improved v{new_version_num})",
         template_name=rv.template_name,
         page_preference=rv.page_preference,
-        target_job_role=rv.target_job_role,
-        job_description=rv.job_description,
-        jd_analysis=rv.jd_analysis,
+        target_job_role=target_role,
+        job_description=jd_text,
+        jd_analysis=jd_analysis.model_dump(),
         content_json=improved_content.model_dump(),
         naukri_profile_json=naukri_profile.model_dump(),
         parent_version_id=rv.id,
@@ -290,7 +547,7 @@ def improve_resume_endpoint(
     db.flush()
 
     after_eval = evaluate_ats_compatibility(
-        cand_dict, improved_content, rv.job_description or "", jd_analysis
+        cand_dict, improved_content, jd_text, jd_analysis
     )
     after_report = AtsReport(
         candidate_id=candidate.id,

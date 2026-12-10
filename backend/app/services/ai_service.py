@@ -1,9 +1,12 @@
+import json
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar
 from openai import OpenAI
+from pydantic import BaseModel
 
 from app.config import get_settings
 from app.schemas import (
+    AssistantChatPayload,
     EducationEntry,
     ExperienceEntry,
     ExtractedProfilePayload,
@@ -12,6 +15,7 @@ from app.schemas import (
     ProjectItem,
     ProjectResumeEntry,
     ResumeContentSchema,
+    ShortlistingCoachResponse,
 )
 
 KNOWN_TECH_SKILLS = [
@@ -71,6 +75,9 @@ PRIVACY_SYSTEM_RULE = (
 )
 
 
+T = TypeVar("T", bound=BaseModel)
+
+
 def get_ai_mode() -> str:
     return "openai" if get_settings().openai_enabled else "fallback"
 
@@ -79,7 +86,69 @@ def _get_openai_client() -> Optional[OpenAI]:
     settings = get_settings()
     if not settings.openai_enabled:
         return None
+    base_url = (settings.openai_base_url or "").strip()
+    if base_url:
+        return OpenAI(api_key=settings.openai_api_key, base_url=base_url)
     return OpenAI(api_key=settings.openai_api_key)
+
+
+def _call_structured_llm(
+    system_prompt: str,
+    user_prompt: str,
+    schema_cls: Type[T],
+    temperature: float = 0.1,
+    history_messages: Optional[List[Dict[str, str]]] = None,
+) -> Optional[T]:
+    client = _get_openai_client()
+    if not client:
+        return None
+    settings = get_settings()
+    is_official_openai = not (settings.openai_base_url or "").strip()
+    convo = list(history_messages or [])
+    if user_prompt:
+        convo.append({"role": "user", "content": user_prompt})
+
+    messages = [{"role": "system", "content": system_prompt}, *convo]
+
+    try:
+        kwargs: Dict[str, Any] = {
+            "model": settings.openai_model,
+            "temperature": temperature,
+            "messages": messages,
+            "response_format": schema_cls,
+        }
+        if is_official_openai:
+            kwargs["store"] = False
+        completion = client.beta.chat.completions.parse(**kwargs)
+        parsed = completion.choices[0].message.parsed
+        if parsed:
+            return parsed
+    except Exception:
+        pass
+
+    # JSON-object fallback for OpenAI-compatible free providers (e.g. Groq / Ollama)
+    try:
+        schema_json = json.dumps(schema_cls.model_json_schema())
+        fallback_messages = [
+            {
+                "role": "system",
+                "content": f"{system_prompt}\nReturn ONLY valid JSON matching this JSON Schema:\n{schema_json}",
+            },
+            *convo,
+        ]
+        res = client.chat.completions.create(
+            model=settings.openai_model,
+            temperature=temperature,
+            messages=fallback_messages,
+            response_format={"type": "json_object"},
+        )
+        raw = res.choices[0].message.content or ""
+        if raw:
+            return schema_cls.model_validate_json(raw)
+    except Exception:
+        pass
+
+    return None
 
 
 def _dedupe_preserve(items: List[str]) -> List[str]:
@@ -182,6 +251,78 @@ def _fallback_extract_profile(raw_text: str) -> ExtractedProfilePayload:
     exp_match = re.search(r"(\d+(?:\.\d+)?\+?)\s*(?:years?|yrs?)\s*(?:of\s+)?(?:experience|exp)?", raw_text, re.IGNORECASE)
     total_exp = f"{exp_match.group(1)} years" if exp_match else ""
 
+    career_objective = ""
+    obj_match = re.search(
+        r"(?:Career\s+Objective|Professional\s+Summary|Summary|Objective|Profile)\s*[:\n]+([\s\S]{10,450}?)(?:\n\s*(?:Education|Experience|Work|Skills|Projects|Technical|Certifications)\b|\n\n)",
+        raw_text,
+        re.IGNORECASE,
+    )
+    if obj_match:
+        career_objective = " ".join(obj_match.group(1).split())[:400]
+
+    prev_company = ""
+    prev_designation = ""
+    emp_dates = ""
+    exp_sec = re.search(
+        r"(?:Work\s+Experience|Professional\s+Experience|Experience|Employment)\s*[:\n]+([\s\S]{0,600})",
+        raw_text,
+        re.IGNORECASE,
+    )
+    if exp_sec:
+        exp_lines = [l.strip("•-* \t") for l in exp_sec.group(1).splitlines() if l.strip()]
+        for el in exp_lines[:5]:
+            if any(stop in el.lower() for stop in ["education", "project", "skill", "certification"]):
+                break
+            date_m = re.search(
+                r"((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{4}\s*[-–to]+\s*(?:Present|Current|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{4}|\d{4})|\b\d{4}\s*[-–to]+\s*(?:Present|Current|\d{4}))",
+                el,
+                re.IGNORECASE,
+            )
+            if date_m and not emp_dates:
+                emp_dates = date_m.group(1).strip()
+            if not prev_designation and any(
+                role_kw in el.lower()
+                for role_kw in ["engineer", "developer", "analyst", "intern", "manager", "consultant", "architect", "lead", "specialist", "executive", "associate", "tester", "qa"]
+            ):
+                if "|" in el:
+                    parts = [p.strip() for p in el.split("|") if p.strip()]
+                    prev_designation = parts[0][:120]
+                    if len(parts) > 1 and not prev_company:
+                        prev_company = parts[1][:120]
+                elif " at " in el.lower():
+                    idx = el.lower().find(" at ")
+                    prev_designation = el[:idx].strip()[:120]
+                    prev_company = el[idx + 4:].split("(")[0].strip()[:120]
+                else:
+                    prev_designation = el[:120]
+            elif not prev_company and len(el) > 2 and not el.endswith("."):
+                prev_company = el[:120]
+
+    internship_exp = ""
+    intern_sec = re.search(r"(?:Internships?)\s*[:\n]+([\s\S]{0,400})", raw_text, re.IGNORECASE)
+    if intern_sec:
+        ilines = []
+        for il in intern_sec.group(1).splitlines()[:4]:
+            c = il.strip("•-* \t")
+            if not c or any(stop in c.lower() for stop in ["education", "project", "skill", "certification", "achievement"]):
+                if ilines:
+                    break
+                continue
+            ilines.append(c)
+        internship_exp = "\n".join(ilines)
+
+    achievements: List[str] = []
+    ach_sec = re.search(r"(?:Achievements?|Awards?|Accomplishments?)\s*[:\n]+([\s\S]{0,400})", raw_text, re.IGNORECASE)
+    if ach_sec:
+        for al in ach_sec.group(1).splitlines()[:5]:
+            c = al.strip("•-* \t")
+            if not c or any(stop in c.lower() for stop in ["education", "project", "skill", "certification", "declaration"]):
+                if achievements:
+                    break
+                continue
+            if len(c) > 4:
+                achievements.append(c[:180])
+
     tech_skills = _extract_skills_from_text(raw_text, KNOWN_TECH_SKILLS)
     soft_skills = _extract_skills_from_text(raw_text, KNOWN_SOFT_SKILLS)
 
@@ -208,7 +349,7 @@ def _fallback_extract_profile(raw_text: str) -> ExtractedProfilePayload:
                 proj_tech = _extract_skills_from_text(pl, KNOWN_TECH_SKILLS)
                 projects.append(ProjectItem(name=f"Project {len(projects)+1}: {pl[:60]}", description=pl, tech_stack=proj_tech))
 
-    category = "experienced_it" if total_exp else "fresher"
+    category = "experienced_it" if (total_exp or prev_company) else "fresher"
     exp_level = "Fresher"
     if exp_match:
         try:
@@ -230,22 +371,22 @@ def _fallback_extract_profile(raw_text: str) -> ExtractedProfilePayload:
         "email": email,
         "phone": phone,
         "current_location": location,
-        "career_objective": "",
+        "career_objective": career_objective,
         "educational_qualification": edu_qual,
         "college_university": college,
         "graduation_year": grad_year,
-        "previous_company": "",
-        "previous_designation": "",
+        "previous_company": prev_company,
+        "previous_designation": prev_designation,
         "total_work_experience": total_exp,
-        "employment_dates": "",
+        "employment_dates": emp_dates,
         "career_gap_details": "",
         "technical_skills": tech_skills,
         "soft_skills": soft_skills,
         "certifications": certs,
-        "internship_experience": "",
+        "internship_experience": internship_exp,
         "projects": projects,
-        "achievements": [],
-        "target_job_role": "",
+        "achievements": achievements,
+        "target_job_role": prev_designation or "",
         "candidate_category": category,
         "experience_level": exp_level,
     }
@@ -254,38 +395,21 @@ def _fallback_extract_profile(raw_text: str) -> ExtractedProfilePayload:
 
 
 def extract_candidate_profile(raw_text: str) -> Tuple[ExtractedProfilePayload, str]:
-    client = _get_openai_client()
-    if client:
-        settings = get_settings()
-        try:
-            completion = client.beta.chat.completions.parse(
-                model=settings.openai_model,
-                temperature=0.1,
-                store=False,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            f"{PRIVACY_SYSTEM_RULE}\n"
-                            "Extract candidate resume details accurately into the JSON schema. "
-                            "Leave fields empty ('') or empty lists if not explicitly stated. "
-                            "Populate missing_info_questions with clear questions for any important missing details."
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": f"Extract candidate profile from this resume text:\n\n{raw_text[:18000]}",
-                    },
-                ],
-                response_format=ExtractedProfilePayload,
-            )
-            parsed = completion.choices[0].message.parsed
-            if parsed:
-                if not parsed.missing_info_questions:
-                    parsed.missing_info_questions = _compute_missing_questions(parsed.model_dump())
-                return parsed, "openai"
-        except Exception:
-            pass
+    parsed = _call_structured_llm(
+        system_prompt=(
+            f"{PRIVACY_SYSTEM_RULE}\n"
+            "Extract candidate resume details accurately into the JSON schema. "
+            "Leave fields empty ('') or empty lists if not explicitly stated. "
+            "Populate missing_info_questions with clear questions for any important missing details."
+        ),
+        user_prompt=f"Extract candidate profile from this resume text:\n\n{raw_text[:18000]}",
+        schema_cls=ExtractedProfilePayload,
+        temperature=0.1,
+    )
+    if parsed:
+        if not parsed.missing_info_questions:
+            parsed.missing_info_questions = _compute_missing_questions(parsed.model_dump())
+        return parsed, "openai"
     return _fallback_extract_profile(raw_text), "fallback"
 
 
@@ -385,40 +509,23 @@ def analyze_job_description(
             suggested_improvements=["Paste a target job description to enable tailored keyword and skill gap analysis."],
         ), get_ai_mode()
 
-    client = _get_openai_client()
-    if client:
-        settings = get_settings()
-        try:
-            completion = client.beta.chat.completions.parse(
-                model=settings.openai_model,
-                temperature=0.1,
-                store=False,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            f"{PRIVACY_SYSTEM_RULE}\n"
-                            "Analyze the target job description and compare it strictly against the candidate's verified profile. "
-                            "Separate required_skills vs preferred_skills. Only put a skill in matching_skills if the candidate "
-                            "genuinely possesses it. Put unverified JD skills into missing_skills."
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Target Job Role: {target_role or candidate.get('target_job_role', '')}\n\n"
-                            f"Candidate Verified Profile:\n{candidate}\n\n"
-                            f"Job Description:\n{job_description[:12000]}"
-                        ),
-                    },
-                ],
-                response_format=JobDescriptionAnalysis,
-            )
-            parsed = completion.choices[0].message.parsed
-            if parsed:
-                return parsed, "openai"
-        except Exception:
-            pass
+    parsed = _call_structured_llm(
+        system_prompt=(
+            f"{PRIVACY_SYSTEM_RULE}\n"
+            "Analyze the target job description and compare it strictly against the candidate's verified profile. "
+            "Separate required_skills vs preferred_skills. Only put a skill in matching_skills if the candidate "
+            "genuinely possesses it. Put unverified JD skills into missing_skills."
+        ),
+        user_prompt=(
+            f"Target Job Role: {target_role or candidate.get('target_job_role', '')}\n\n"
+            f"Candidate Verified Profile:\n{candidate}\n\n"
+            f"Job Description:\n{job_description[:12000]}"
+        ),
+        schema_cls=JobDescriptionAnalysis,
+        temperature=0.1,
+    )
+    if parsed:
+        return parsed, "openai"
     return _fallback_analyze_jd(candidate, target_role, job_description), "fallback"
 
 
@@ -590,46 +697,29 @@ def generate_resume_content(
     jd_analysis: JobDescriptionAnalysis,
     page_preference: str,
 ) -> Tuple[ResumeContentSchema, str]:
-    client = _get_openai_client()
     category = candidate.get("candidate_category", "fresher")
     guidance = CATEGORY_GUIDANCE.get(category, CATEGORY_GUIDANCE["fresher"])
 
-    if client:
-        settings = get_settings()
-        try:
-            completion = client.beta.chat.completions.parse(
-                model=settings.openai_model,
-                temperature=0.2,
-                store=False,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            f"{PRIVACY_SYSTEM_RULE}\n"
-                            f"Category Instructions: {guidance}\n"
-                            f"Page Length Preference: {page_preference}. "
-                            "Generate a clean single-column ATS-friendly resume JSON. "
-                            "Include relevant job description keywords ONLY where they truthfully match the candidate's profile. "
-                            "Only include achievements if explicitly provided by the candidate."
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Target Job Role: {target_role or candidate.get('target_job_role', '')}\n\n"
-                            f"Verified Candidate Profile:\n{candidate}\n\n"
-                            f"Job Description Analysis:\n{jd_analysis.model_dump()}\n\n"
-                            f"Job Description Excerpt:\n{job_description[:6000]}"
-                        ),
-                    },
-                ],
-                response_format=ResumeContentSchema,
-            )
-            parsed = completion.choices[0].message.parsed
-            if parsed:
-                return parsed, "openai"
-        except Exception:
-            pass
+    parsed = _call_structured_llm(
+        system_prompt=(
+            f"{PRIVACY_SYSTEM_RULE}\n"
+            f"Category Instructions: {guidance}\n"
+            f"Page Length Preference: {page_preference}. "
+            "Generate a clean single-column ATS-friendly resume JSON. "
+            "Include relevant job description keywords ONLY where they truthfully match the candidate's profile. "
+            "Only include achievements if explicitly provided by the candidate."
+        ),
+        user_prompt=(
+            f"Target Job Role: {target_role or candidate.get('target_job_role', '')}\n\n"
+            f"Verified Candidate Profile:\n{candidate}\n\n"
+            f"Job Description Analysis:\n{jd_analysis.model_dump()}\n\n"
+            f"Job Description Excerpt:\n{job_description[:6000]}"
+        ),
+        schema_cls=ResumeContentSchema,
+        temperature=0.2,
+    )
+    if parsed:
+        return parsed, "openai"
     return _fallback_generate_resume(candidate, target_role, jd_analysis, page_preference), "fallback"
 
 
@@ -711,46 +801,45 @@ def improve_resume_content(
     ats_report: Dict[str, Any],
     jd_analysis: JobDescriptionAnalysis,
     job_description: str,
+    custom_instruction: str = "",
 ) -> Tuple[ResumeContentSchema, str]:
-    client = _get_openai_client()
     category = candidate.get("candidate_category", "fresher")
     guidance = CATEGORY_GUIDANCE.get(category, CATEGORY_GUIDANCE["fresher"])
 
-    if client:
-        settings = get_settings()
-        try:
-            completion = client.beta.chat.completions.parse(
-                model=settings.openai_model,
-                temperature=0.2,
-                store=False,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            f"{PRIVACY_SYSTEM_RULE}\n"
-                            f"Category Instructions: {guidance}\n"
-                            "Improve the existing resume based on the ATS compatibility report and 'What Should Be Improved?' feedback. "
-                            "Strengthen action verbs, surface verified unhighlighted candidate skills, clarify project/experience descriptions, "
-                            "and incorporate truthful JD keywords. NEVER add unconfirmed missing skills or fabricated metrics."
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Verified Candidate Profile:\n{candidate}\n\n"
-                            f"Current Resume Content:\n{current_resume.model_dump()}\n\n"
-                            f"ATS Analysis & Improvement Areas:\n{ats_report}\n\n"
-                            f"Job Description:\n{job_description[:5000]}"
-                        ),
-                    },
-                ],
-                response_format=ResumeContentSchema,
-            )
-            parsed = completion.choices[0].message.parsed
-            if parsed:
-                return parsed, "openai"
-        except Exception:
-            pass
+    extra_req = (
+        f"\nUser Custom Optimization Request: {custom_instruction.strip()}"
+        if custom_instruction.strip()
+        else ""
+    )
+
+    parsed = _call_structured_llm(
+        system_prompt=(
+            f"{PRIVACY_SYSTEM_RULE}\n"
+            f"Category Instructions: {guidance}\n"
+            "Goal: Optimize this resume to maximize truthful ATS compatibility (targeting 95%+ when skills match) "
+            "and recruiter shortlisting appeal.\n"
+            "Checklist:\n"
+            "1. Craft a sharp professional_headline containing the target role and top verified skills.\n"
+            "2. Keep professional_summary between 35 and 80 words, naturally weaving in ALL verified matching JD keywords.\n"
+            "3. Ensure EVERY verified technical skill from the candidate profile appears naturally in the summary, "
+            "experience bullets, or project bullets (zero unhighlighted verified skills).\n"
+            "4. Start EVERY experience and project bullet with a strong action verb (Built, Developed, Engineered, "
+            "Implemented, Designed, Automated, Delivered, Analyzed).\n"
+            "5. Ensure 2+ detailed, action-oriented bullets per project/role.\n"
+            "6. NEVER add unconfirmed missing JD skills or fabricated numbers/metrics."
+            f"{extra_req}"
+        ),
+        user_prompt=(
+            f"Verified Candidate Profile:\n{candidate}\n\n"
+            f"Current Resume Content:\n{current_resume.model_dump()}\n\n"
+            f"ATS Analysis & Improvement Areas:\n{ats_report}\n\n"
+            f"Job Description:\n{job_description[:5000]}"
+        ),
+        schema_cls=ResumeContentSchema,
+        temperature=0.2,
+    )
+    if parsed:
+        return parsed, "openai"
     return _fallback_improve_resume(candidate, current_resume, ats_report, jd_analysis), "fallback"
 
 
@@ -795,37 +884,206 @@ def _fallback_naukri_profile(
 def generate_naukri_profile(
     candidate: Dict[str, Any], resume: ResumeContentSchema, target_role: str
 ) -> Tuple[NaukriProfileSchema, str]:
-    client = _get_openai_client()
-    if client:
-        settings = get_settings()
-        try:
-            completion = client.beta.chat.completions.parse(
-                model=settings.openai_model,
-                temperature=0.2,
-                store=False,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            f"{PRIVACY_SYSTEM_RULE}\n"
-                            "Generate a complete Naukri.com candidate profile from the verified resume and candidate profile. "
-                            "Keep resume_headline under 250 characters and rich in verified skills."
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Target Job Role: {target_role}\n\n"
-                            f"Candidate Profile:\n{candidate}\n\n"
-                            f"Generated Resume:\n{resume.model_dump()}"
-                        ),
-                    },
-                ],
-                response_format=NaukriProfileSchema,
-            )
-            parsed = completion.choices[0].message.parsed
-            if parsed:
-                return parsed, "openai"
-        except Exception:
-            pass
+    parsed = _call_structured_llm(
+        system_prompt=(
+            f"{PRIVACY_SYSTEM_RULE}\n"
+            "Generate a complete Naukri.com candidate profile from the verified resume and candidate profile. "
+            "Keep resume_headline under 250 characters and rich in verified skills."
+        ),
+        user_prompt=(
+            f"Target Job Role: {target_role}\n\n"
+            f"Candidate Profile:\n{candidate}\n\n"
+            f"Generated Resume:\n{resume.model_dump()}"
+        ),
+        schema_cls=NaukriProfileSchema,
+        temperature=0.2,
+    )
+    if parsed:
+        return parsed, "openai"
     return _fallback_naukri_profile(candidate, resume, target_role), "fallback"
+
+
+def _fallback_shortlisting_coach(
+    candidate: Dict[str, Any],
+    resume: ResumeContentSchema,
+    ats_report: Dict[str, Any],
+    jd_analysis: JobDescriptionAnalysis,
+    question: str,
+) -> ShortlistingCoachResponse:
+    role = jd_analysis.target_role or candidate.get("target_job_role") or "the target role"
+    score = ats_report.get("overall_score", 0)
+    missing_kw = ats_report.get("missing_keywords") or []
+    unhighlighted = ats_report.get("unhighlighted_skills") or []
+    verified = list(candidate.get("technical_skills") or [])
+
+    changes_to_95: List[str] = []
+    if score >= 95:
+        changes_to_95.append(
+            f"Current Estimated ATS Score is already {score}/100 (>= 95%). Do a quick human proofread before exporting."
+        )
+    else:
+        if missing_kw:
+            changes_to_95.append(
+                f"Confirm any of these missing JD skills the candidate actually knows ({', '.join(missing_kw[:6])}) — adding unverified skills is blocked for truthfulness."
+            )
+        if unhighlighted:
+            changes_to_95.append(
+                f"Weave unhighlighted verified skills ({', '.join(unhighlighted[:6])}) into the Professional Summary and Project bullets."
+            )
+        for item in ats_report.get("what_should_be_improved") or []:
+            if item not in changes_to_95:
+                changes_to_95.append(item)
+
+    ideas = [
+        f"Put '{role}' and your top 3–4 matching verified skills ({', '.join(verified[:4]) or 'core stack'}) in the first line (Headline) so recruiters spot fit in under 6 seconds.",
+        "Lead each project or role bullet with an action verb + exact tech used + clear engineering purpose (architecture, API, database, testing, or deployment).",
+        "Keep formatting 100% single-column with standard headings so automated parsers never drop text from multi-column boxes.",
+    ]
+    if missing_kw:
+        ideas.append(
+            f"If the candidate has not used {missing_kw[0]} yet, suggest building a small weekend demo project with it and adding the verified project to the profile before applying."
+        )
+
+    rewrites: List[str] = []
+    for p in resume.project_experience[:2]:
+        tech = ", ".join(p.technologies[:4] or verified[:4])
+        rewrites.append(
+            f"Designed and implemented {p.name} utilizing {tech or 'modern web technologies'} with clean modular architecture and reliable data handling."
+        )
+    if not rewrites and verified:
+        rewrites.append(
+            f"Developed structured application modules applying {', '.join(verified[:5])} to meet {role} requirements."
+        )
+
+    answer = ""
+    if question.strip():
+        answer = (
+            f"For {role} (current Estimated ATS Score: {score}/100): focus first on confirming any genuine JD skills from "
+            f"[{', '.join(missing_kw[:5]) or 'none missing'}], then click 'Optimize Resume (Target 95%+)' so all verified skills "
+            f"are embedded directly in the summary and action-oriented project bullets."
+        )
+
+    return ShortlistingCoachResponse(
+        shortlisting_ideas=ideas,
+        changes_to_reach_95=changes_to_95,
+        suggested_bullet_rewrites=rewrites,
+        custom_answer=answer,
+    )
+
+
+def generate_shortlisting_coach(
+    candidate: Dict[str, Any],
+    resume: ResumeContentSchema,
+    ats_report: Dict[str, Any],
+    jd_analysis: JobDescriptionAnalysis,
+    job_description: str,
+    question: str = "",
+) -> Tuple[ShortlistingCoachResponse, str]:
+    category = candidate.get("candidate_category", "fresher")
+    guidance = CATEGORY_GUIDANCE.get(category, CATEGORY_GUIDANCE["fresher"])
+
+    parsed = _call_structured_llm(
+        system_prompt=(
+            f"{PRIVACY_SYSTEM_RULE}\n"
+            f"Category Instructions: {guidance}\n"
+            "You are an expert technical recruiter and ATS optimization advisor. "
+            "Analyze the candidate's verified profile, current resume, current Estimated ATS Score breakdown, and target job description. "
+            "Provide:\n"
+            "1. shortlisting_ideas: 4-6 practical, high-impact ideas to help this candidate get shortlisted easily.\n"
+            "2. changes_to_reach_95: Exact point-by-point changes needed to push the Estimated ATS Score above 95% WITHOUT inventing fake skills or metrics.\n"
+            "3. suggested_bullet_rewrites: 3-5 crisp, truthful, action-oriented bullet points ready to copy or apply.\n"
+            "4. custom_answer: If the user asked a specific question, answer it directly and concisely."
+        ),
+        user_prompt=(
+            f"User Question / Focus: {question.strip() or 'How can we optimize this resume to score 95%+ and get shortlisted easily?'}\n\n"
+            f"Verified Candidate Profile:\n{candidate}\n\n"
+            f"Current Resume:\n{resume.model_dump()}\n\n"
+            f"Current ATS Report (Score {ats_report.get('overall_score', 0)}/100):\n{ats_report}\n\n"
+            f"Job Description:\n{job_description[:5000]}"
+        ),
+        schema_cls=ShortlistingCoachResponse,
+        temperature=0.3,
+    )
+    if parsed:
+        return parsed, "openai"
+    return _fallback_shortlisting_coach(candidate, resume, ats_report, jd_analysis, question), "fallback"
+
+
+def chat_resume_assistant(
+    messages: List[Dict[str, str]],
+    candidate: Optional[Dict[str, Any]] = None,
+    resume_content: Optional[Dict[str, Any]] = None,
+    ats_report: Optional[Dict[str, Any]] = None,
+    target_job_role: str = "",
+    job_description: str = "",
+) -> Tuple[AssistantChatPayload, str]:
+    context_parts: List[str] = []
+    if target_job_role:
+        context_parts.append(f"Target Job Role: {target_job_role}")
+    if candidate:
+        context_parts.append(f"Verified Candidate Profile:\n{json.dumps(candidate)[:4000]}")
+    if resume_content:
+        context_parts.append(f"Current Resume JSON:\n{json.dumps(resume_content)[:4000]}")
+    if ats_report:
+        context_parts.append(f"Latest ATS Report:\n{json.dumps(ats_report)[:2500]}")
+    if job_description.strip():
+        context_parts.append(f"Target Job Description:\n{job_description[:3500]}")
+
+    context_blob = "\n\n".join(context_parts) or "No specific candidate selected yet — give general ATS resume building and shortlisting advice."
+
+    system_prompt = (
+        f"{PRIVACY_SYSTEM_RULE}\n"
+        "You are an interactive built-in AI Resume & Career Ideas Assistant (like ChatGPT, embedded directly inside ATS Resume Studio).\n"
+        "Help the user brainstorm resume structure, headlines, summaries, truthful bullet rewrites, career-gap framing, "
+        "non-IT-to-IT transferable skills, JD tailoring, and shortlisting ideas.\n"
+        "Always clearly distinguish truthful suggestions based on the candidate's verified profile from optional new skills/projects "
+        "the candidate would need to confirm or learn.\n\n"
+        f"ACTIVE WORKSPACE CONTEXT:\n{context_blob}"
+    )
+
+    clean_history = [
+        {"role": m["role"], "content": m["content"]}
+        for m in messages[-12:]
+        if m.get("content", "").strip()
+    ]
+    if not clean_history:
+        clean_history = [{"role": "user", "content": "Give me top ideas to build and optimize this resume for shortlisting."}]
+
+    parsed = _call_structured_llm(
+        system_prompt=system_prompt,
+        user_prompt="",
+        schema_cls=AssistantChatPayload,
+        temperature=0.35,
+        history_messages=clean_history,
+    )
+    if parsed:
+        return parsed, "openai"
+
+    last_q = clean_history[-1]["content"]
+    name = (candidate or {}).get("full_name") or "the candidate"
+    role = target_job_role or (candidate or {}).get("target_job_role") or "the target role"
+    skills = ", ".join((candidate or {}).get("technical_skills") or []) or "relevant technical skills"
+    score = (ats_report or {}).get("overall_score")
+
+    reply = (
+        f"Here are practical resume ideas for {name} targeting {role}"
+        + (f" (current Estimated ATS Score: {score}/100)" if score is not None else "")
+        + f": Lead with a clear headline combining '{role}' and your strongest verified skills ({skills}), "
+        f"use action-verb bullets across projects and experience, and confirm any genuine missing JD keywords before optimizing."
+    )
+    if last_q:
+        reply = f"Regarding \"{last_q[:80]}\": {reply}"
+
+    return AssistantChatPayload(
+        reply=reply,
+        quick_ideas=[
+            f"Use headline format: '{role} | {skills.split(',')[0].strip()} | ...' for instant recruiter clarity.",
+            "Place 2–3 strong project bullets demonstrating architecture, tools used, and verified outcomes.",
+            "Keep single-column formatting with standard headings (Summary, Technical Skills, Experience, Projects, Education).",
+        ],
+        recommended_changes=[
+            "Highlight all verified technical skills directly inside the Professional Summary and Project bullets.",
+            "Paste the target job description in Builder or ATS Analyzer to check exact keyword gaps.",
+            "Click 'Improve My Resume (Target 95%+)' after confirming any real missing skills.",
+        ],
+    ), "fallback"

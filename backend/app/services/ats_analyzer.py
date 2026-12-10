@@ -10,6 +10,9 @@ STOP_WORDS = {
     "experience", "ability", "knowledge", "strong", "good", "using", "based",
     "must", "should", "plus", "preferred", "required", "responsibilities",
     "requirements", "years", "year", "degree", "bachelor", "master", "working",
+    "looking", "build", "building", "develop", "developing", "software", "engineer",
+    "developer", "support", "including", "across", "within", "well", "high",
+    "join", "company", "business", "solution", "solutions", "help", "make",
 }
 
 
@@ -42,18 +45,20 @@ def _extract_jd_keywords(job_description: str, jd_analysis: JobDescriptionAnalys
     base_keywords = list(jd_analysis.required_skills) + list(jd_analysis.preferred_skills)
     if job_description.strip():
         tech_in_jd = _extract_skills_from_text(job_description, KNOWN_TECH_SKILLS)
-        tokens = re.findall(r"\b[A-Za-z][A-Za-z0-9+#.\-]{2,}\b", job_description)
-        freq: Dict[str, int] = {}
-        for tok in tokens:
-            low = tok.lower().strip(".,-:")
-            if low in STOP_WORDS or len(low) < 3:
-                continue
-            freq[low] = freq.get(low, 0) + 1
-        top_tokens = [
-            k for k, v in sorted(freq.items(), key=lambda x: (-x[1], x[0])) if v >= 2
-        ][:12]
         base_keywords.extend(tech_in_jd)
-        base_keywords.extend(top_tokens)
+        # Only add repeated tokens if we don't already have enough concrete JD skills
+        if len(_dedupe_preserve(base_keywords)) < 5:
+            tokens = re.findall(r"\b[A-Za-z][A-Za-z0-9+#.\-]{2,}\b", job_description)
+            freq: Dict[str, int] = {}
+            for tok in tokens:
+                low = tok.lower().strip(".,-:")
+                if low in STOP_WORDS or len(low) < 3:
+                    continue
+                freq[low] = freq.get(low, 0) + 1
+            top_tokens = [
+                k for k, v in sorted(freq.items(), key=lambda x: (-x[1], x[0])) if v >= 2
+            ][:6]
+            base_keywords.extend(top_tokens)
     return _dedupe_preserve(base_keywords)[:25]
 
 
@@ -84,9 +89,19 @@ def evaluate_ats_compatibility(
             f"({round(kw_ratio * 100)}% alignment)."
         )
     else:
-        kw_score = 18 if resume.professional_headline and resume.professional_summary else 12
+        has_headline = bool(resume.professional_headline.strip())
+        has_summary = len(resume.professional_summary.split()) >= 20
+        resume_skills_count = sum(len(v) for v in resume.technical_skills.values())
+        kw_score = 16
+        if has_headline:
+            kw_score += 4
+        if has_summary:
+            kw_score += 5
+        if resume_skills_count >= 4:
+            kw_score += 5
+        kw_score = min(30, kw_score)
         kw_explanation = (
-            "No target job description was provided; baseline keyword score assigned from role headline and summary."
+            "No target job description was provided; baseline keyword score assigned from role headline, summary depth, and skill alignment. Paste a JD for exact role matching."
         )
 
     # 2. Technical skill matching (25 points)
@@ -137,8 +152,11 @@ def evaluate_ats_compatibility(
         else:
             exp_notes.append("Add more action-oriented bullet points to professional experience.")
     elif category in {"fresher", "non_it_to_it"}:
+        proj_bullets = [b for p in resume.project_experience for b in p.bullets]
         if has_projects or has_internships:
             exp_score += 12
+            if len(proj_bullets) >= 2 or (has_projects and has_internships):
+                exp_score += 2
             exp_notes.append("Fresher/career-switcher evaluated on project and internship depth.")
         else:
             exp_notes.append("Add internships or detailed technical projects to demonstrate practical readiness.")

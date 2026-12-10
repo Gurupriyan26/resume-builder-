@@ -1,4 +1,5 @@
 import {
+  AssistantChatResponse,
   CandidateDetail,
   CandidateProfile,
   CandidateSummary,
@@ -8,6 +9,7 @@ import {
   PagePreference,
   ResumeContent,
   ResumeVersion,
+  ShortlistingCoachResponse,
   TemplateName,
 } from "./types";
 
@@ -161,6 +163,31 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  uploadAndGenerate: (payload: {
+    file: File;
+    target_job_role?: string;
+    job_description?: string;
+    template_name?: TemplateName;
+    page_preference?: PagePreference;
+  }) => {
+    const fd = new FormData();
+    fd.append("file", payload.file);
+    fd.append("target_job_role", payload.target_job_role || "");
+    fd.append("job_description", payload.job_description || "");
+    fd.append("template_name", payload.template_name || "classic_ats");
+    fd.append("page_preference", payload.page_preference || "one_page");
+    return apiRequest<{
+      candidate_id: string;
+      resume_version: ResumeVersion;
+      ats_report: string;
+      missing_info_questions: string[];
+      ai_mode: string;
+    }>("/api/resumes/upload-and-generate", {
+      method: "POST",
+      body: fd,
+    });
+  },
+
   generateResume: (payload: {
     candidate_id: string;
     target_job_role: string;
@@ -194,7 +221,10 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  improveResume: (versionId: string) =>
+  improveResume: (
+    versionId: string,
+    payload?: { target_job_role?: string; job_description?: string; custom_instruction?: string }
+  ) =>
     apiRequest<{
       before_score: number;
       after_score: number;
@@ -203,6 +233,31 @@ export const api = {
       ai_mode: string;
     }>(`/api/resumes/${versionId}/improve`, {
       method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+
+  coachResume: (
+    versionId: string,
+    payload?: { question?: string; target_job_role?: string; job_description?: string }
+  ) =>
+    apiRequest<{ coach: ShortlistingCoachResponse; ai_mode: string }>(
+      `/api/resumes/${versionId}/coach`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload || {}),
+      }
+    ),
+
+  assistantChat: (payload: {
+    candidate_id?: string;
+    resume_version_id?: string;
+    target_job_role?: string;
+    job_description?: string;
+    messages: { role: "user" | "assistant"; content: string }[];
+  }) =>
+    apiRequest<AssistantChatResponse>("/api/resumes/assistant-chat", {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
 
   regenerateNaukri: (versionId: string) =>

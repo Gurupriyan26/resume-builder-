@@ -247,3 +247,67 @@ def test_full_mvp_workflow():
         del_res = client.delete(f"/api/candidates/{cand1['id']}", headers=headers)
         assert del_res.status_code == 204
         assert client.get(f"/api/candidates/{cand1['id']}", headers=headers).status_code == 404
+
+        # 13. One-step upload-and-generate directly produces ATS resume without manual form
+        quick_res = client.post(
+            "/api/resumes/upload-and-generate",
+            headers=headers,
+            files={"file": ("aarav_quick.pdf", pdf_bytes, "application/pdf")},
+            data={
+                "target_job_role": "Backend Python Developer",
+                "job_description": jd_text,
+                "template_name": "classic_ats",
+                "page_preference": "one_page",
+            },
+        )
+        assert quick_res.status_code == 200
+        qdata = quick_res.json()
+        assert qdata["candidate_id"]
+        qrv = qdata["resume_version"]
+        assert qrv["content_json"]["full_name"] == "Aarav Sharma"
+        assert len(qrv["ats_reports"]) == 1
+        q_pdf = client.get(f"/api/resumes/{qrv['id']}/export/pdf", headers=headers)
+        assert q_pdf.status_code == 200
+        assert q_pdf.content[:4] == b"%PDF"
+
+        # 14. AI Shortlisting Coach + confirm verified skills + optimize >= 95%
+        coach_res = client.post(
+            f"/api/resumes/{qrv['id']}/coach",
+            headers=headers,
+            json={"question": "How can we reach 95%+?"},
+        )
+        assert coach_res.status_code == 200
+        coach_data = coach_res.json()["coach"]
+        assert len(coach_data["shortlisting_ideas"]) >= 1
+        assert len(coach_data["changes_to_reach_95"]) >= 1
+
+        confirm_res = client.post(
+            f"/api/candidates/{qdata['candidate_id']}/confirm-skills",
+            headers=headers,
+            json={"skills": ["Redis", "Kubernetes", "AWS"]},
+        )
+        assert confirm_res.status_code == 200
+        opt_res = client.post(
+            f"/api/resumes/{qrv['id']}/improve",
+            headers=headers,
+            json={"job_description": jd_text, "custom_instruction": "Optimize for 95%+"},
+        )
+        assert opt_res.status_code == 200
+        assert opt_res.json()["after_score"] >= 95
+
+        # 15. Built-in multi-turn AI Assistant endpoint
+        chat_res = client.post(
+            "/api/resumes/assistant-chat",
+            headers=headers,
+            json={
+                "candidate_id": qdata["candidate_id"],
+                "resume_version_id": opt_res.json()["improved_version"]["id"],
+                "messages": [
+                    {"role": "user", "content": "Give me 3 ideas to get shortlisted faster."}
+                ],
+            },
+        )
+        assert chat_res.status_code == 200
+        cdata = chat_res.json()
+        assert cdata["reply"]
+        assert len(cdata["quick_ideas"]) >= 1

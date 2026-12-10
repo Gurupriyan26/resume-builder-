@@ -207,3 +207,24 @@ export interface DashboardStats {
   recent_activity: ActivityLogItem[];
   ai_mode: string;
 }
+
+export interface ShortlistingCoachResponse {
+  shortlisting_ideas: string[];
+  changes_to_reach_95: string[];
+  suggested_bullet_rewrites: string[];
+  custom_answer: string;
+}
+
+export interface AssistantMessage {
+  role: "user" | "assistant";
+  content: string;
+  quick_ideas?: string[];
+  recommended_changes?: string[];
+}
+
+export interface AssistantChatResponse {
+  reply: string;
+  quick_ideas: string[];
+  recommended_changes: string[];
+  ai_mode: string;
+}

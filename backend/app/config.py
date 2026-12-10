@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     database_url: str = f"sqlite:///{(BASE_DIR / 'resume_builder.db').as_posix()}"
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
+    openai_base_url: str = ""
 
     auth_secret_key: str = "dev-secret-change-in-production-9f4c2a1b"
     admin_username: str = "admin"
