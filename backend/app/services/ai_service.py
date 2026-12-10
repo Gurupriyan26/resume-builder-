@@ -88,8 +88,17 @@ def _get_openai_client() -> Optional[OpenAI]:
         return None
     base_url = (settings.openai_base_url or "").strip()
     if base_url:
-        return OpenAI(api_key=settings.openai_api_key, base_url=base_url)
-    return OpenAI(api_key=settings.openai_api_key)
+        return OpenAI(
+            api_key=settings.openai_api_key,
+            base_url=base_url,
+            timeout=18.0,
+            max_retries=1,
+        )
+    return OpenAI(
+        api_key=settings.openai_api_key,
+        timeout=18.0,
+        max_retries=1,
+    )
 
 
 def _call_structured_llm(
@@ -110,23 +119,22 @@ def _call_structured_llm(
 
     messages = [{"role": "system", "content": system_prompt}, *convo]
 
-    try:
-        kwargs: Dict[str, Any] = {
-            "model": settings.openai_model,
-            "temperature": temperature,
-            "messages": messages,
-            "response_format": schema_cls,
-        }
-        if is_official_openai:
-            kwargs["store"] = False
-        completion = client.beta.chat.completions.parse(**kwargs)
-        parsed = completion.choices[0].message.parsed
-        if parsed:
-            return parsed
-    except Exception:
-        pass
+    if is_official_openai:
+        try:
+            completion = client.beta.chat.completions.parse(
+                model=settings.openai_model,
+                temperature=temperature,
+                store=False,
+                messages=messages,
+                response_format=schema_cls,
+            )
+            parsed = completion.choices[0].message.parsed
+            if parsed:
+                return parsed
+        except Exception:
+            pass
 
-    # JSON-object fallback for OpenAI-compatible free providers (e.g. Groq / Ollama)
+    # JSON-object structured mode for OpenAI-compatible providers (Groq / Gemini / Ollama)
     try:
         schema_json = json.dumps(schema_cls.model_json_schema())
         fallback_messages = [

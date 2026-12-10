@@ -22,6 +22,7 @@ from app.schemas import (
 )
 from app.services.ai_service import (
     _dedupe_preserve,
+    _fallback_naukri_profile,
     analyze_job_description,
     chat_resume_assistant,
     extract_candidate_profile,
@@ -229,7 +230,7 @@ def assistant_chat_endpoint(
             resolved_jd,
             custom_instruction=result.optimization_instruction or msg_dicts[-1]["content"],
         )
-        naukri_profile, _ = generate_naukri_profile(cand_dict, improved_content, resolved_role)
+        naukri_profile = _fallback_naukri_profile(cand_dict, improved_content, resolved_role)
         existing_count = (
             db.query(ResumeVersion).filter(ResumeVersion.candidate_id == candidate.id).count()
         )
@@ -319,7 +320,7 @@ def _build_and_score_resume(
         jd_analysis,
         page_preference,
     )
-    naukri_profile, _ = generate_naukri_profile(cand_dict, resume_content, resolved_role)
+    naukri_profile = _fallback_naukri_profile(cand_dict, resume_content, resolved_role)
 
     existing_count = (
         db.query(ResumeVersion)
@@ -537,7 +538,7 @@ def update_resume_version(
                 **ats_eval,
             )
             db.add(new_report)
-            naukri, _ = generate_naukri_profile(cand_dict, payload.content_json, rv.target_job_role)
+            naukri = _fallback_naukri_profile(cand_dict, payload.content_json, rv.target_job_role)
             rv.naukri_profile_json = naukri.model_dump()
             candidate.status = "needs_improvement" if ats_eval["overall_score"] < 75 else "ready"
             _log_activity(
@@ -663,7 +664,7 @@ def improve_resume_endpoint(
         jd_text,
         custom_instruction=custom_instruction,
     )
-    naukri_profile, _ = generate_naukri_profile(cand_dict, improved_content, target_role)
+    naukri_profile = _fallback_naukri_profile(cand_dict, improved_content, target_role)
 
     existing_count = (
         db.query(ResumeVersion)
